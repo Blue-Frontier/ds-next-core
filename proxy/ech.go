@@ -62,11 +62,22 @@ func (e *echState) list(ctx context.Context, host string, r *dnsres.Resolver) []
 // resolver that publishes ECH parameters, and on networks that reset TLS for
 // cloudflare-dns.com no such resolver can be reached, so the app pins the value
 // it obtained while a working network was available.
-var bundledShared []byte
+var (
+	bundledSharedMu sync.RWMutex
+	bundledShared   []byte
+)
 
 // SetBundledSharedECH records the shared ECHConfigList shipped with the app.
 func SetBundledSharedECH(list []byte) {
+	bundledSharedMu.Lock()
 	bundledShared = append([]byte(nil), list...)
+	bundledSharedMu.Unlock()
+}
+
+func bundledSharedCopy() []byte {
+	bundledSharedMu.RLock()
+	defer bundledSharedMu.RUnlock()
+	return append([]byte(nil), bundledShared...)
 }
 
 func (e *echState) shared(ctx context.Context, r *dnsres.Resolver) []byte {
@@ -80,14 +91,14 @@ func (e *echState) shared(ctx context.Context, r *dnsres.Resolver) []byte {
 		}
 		// A negative entry only says the record was missing once; the bundled
 		// copy may still be usable.
-		return bundledShared
+		return bundledSharedCopy()
 	}
 	// The bundled copy is the same configuration the lookup would return, and a
 	// live lookup on a network that blocks it costs the full DNS deadline on the
 	// connection's path, so it is preferred when present.
-	if len(bundledShared) > 0 {
-		e.store(name, bundledShared)
-		return bundledShared
+	if bundled := bundledSharedCopy(); len(bundled) > 0 {
+		e.store(name, bundled)
+		return bundled
 	}
 	rec, err := r.LookupHTTPS(ctx, name, e.cfg.DNS)
 	if err == nil && rec != nil && len(rec.ECH) > 0 {
@@ -100,7 +111,53 @@ func (e *echState) shared(ctx context.Context, r *dnsres.Resolver) []byte {
 		e.store(name, nil)
 	}
 	// Either way the bundled copy still lets the connection use ECH.
-	return bundledShared
+	return bundledSharedCopy()
+}
+
+// invalidate drops the cached config for host and the shared public name, so
+// the next lookup asks the resolver again.
+func (e *echState) invalidate(host string) {
+	e.mu.Lock()
+	delete(e.entries, host)
+	if e.cfg.PublicName != "" {
+		delete(e.entries, e.cfg.PublicName)
+	}
+	e.mu.Unlock()
+}
+
+// refresh re-fetches the ECH config after a server rejected the cached one.
+// The bundled copy is pinned, so it is ignored here: a rejection is exactly the
+// signal that the pinned value has rotated.
+func (e *echState) refresh(ctx context.Context, host string, r *dnsres.Resolver) []byte {
+	e.invalidate(host)
+	if host != e.cfg.PublicName {
+		if rec, err := r.LookupHTTPS(ctx, host, e.cfg.DNS); err == nil && rec != nil && len(rec.ECH) > 0 {
+			e.store(host, rec.ECH)
+			return rec.ECH
+		}
+	}
+	if e.cfg.PublicName == "" {
+		return nil
+	}
+	rec, err := r.LookupHTTPS(ctx, e.cfg.PublicName, e.cfg.DNS)
+	if err != nil || rec == nil || len(rec.ECH) == 0 {
+		return nil
+	}
+	e.store(e.cfg.PublicName, rec.ECH)
+	// Keep the process-wide pin fresh for later connections and for a cache
+	// entry that expires before the next request.
+	SetBundledSharedECH(rec.ECH)
+	return rec.ECH
+}
+
+// refreshECH is the Server-level wrapper used by the dialer after a rejected
+// ECH handshake.
+func (s *Server) refreshECH(ctx context.Context, host string) []byte {
+	st := s.st()
+	if st == nil || st.ech == nil {
+		return nil
+	}
+	return st.ech.refresh(ctx, host, st.dns)
 }
 
 func (e *echState) cached(host string) ([]byte, bool) {

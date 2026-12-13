@@ -1080,11 +1080,29 @@ func (s *Server) dialOne(ctx context.Context, dialer *net.Dialer, host, port, sc
 	}
 	if err := uconn.HandshakeContext(ctx); err != nil {
 		raw.Close()
-		if echRejected(err) && ctx.Value(skipECHKey{}) == nil {
+		if echRejected(err) {
 			// The server answered for the outer name, so it refused the ECH
-			// configuration; a plain handshake is the only way left.
-			s.Log.Debug("ech rejected, retrying without it", "host", host)
-			return s.dialOne(context.WithValue(ctx, skipECHKey{}, true), dialer, host, port, scheme, action, matched, ip)
+			// configuration. The pinned/bundled list may have rotated: fetch a
+			// fresh one and retry ECH once before giving up on it.
+			if ctx.Value(refreshECHKey{}) == nil {
+				timeout := s.DialTimeout
+				if timeout <= 0 {
+					timeout = 8 * time.Second
+				}
+				refreshCtx, cancel := context.WithTimeout(context.Background(), timeout)
+				fresh := s.refreshECH(refreshCtx, host)
+				cancel()
+				if len(fresh) > 0 {
+					s.Log.Debug("ech rejected, refreshed config and retrying", "host", host, "bytes", len(fresh))
+					return s.dialOne(context.WithValue(ctx, refreshECHKey{}, true), dialer, host, port, scheme, action, matched, ip)
+				}
+			}
+			if ctx.Value(skipECHKey{}) == nil {
+				// A fresh list is unavailable or was rejected too; a plain
+				// handshake is the only way left.
+				s.Log.Debug("ech rejected, retrying without it", "host", host)
+				return s.dialOne(context.WithValue(ctx, skipECHKey{}, true), dialer, host, port, scheme, action, matched, ip)
+			}
 		}
 		return nil, err
 	}
@@ -1272,6 +1290,11 @@ func responseSize(resp *http.Response, head []byte) int {
 
 // skipECHKey marks a dial that must not offer ECH again.
 type skipECHKey struct{}
+
+// refreshECHKey marks a dial that already refreshed the ECH config after a
+// rejection, so a second rejection falls back to a plain handshake instead of
+// looping on DNS.
+type refreshECHKey struct{}
 
 // echRejected reports the certificate failure a server produces when it
 // refuses the ECH configuration and answers for the outer name instead.
