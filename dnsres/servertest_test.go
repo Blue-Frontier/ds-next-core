@@ -23,10 +23,12 @@ func discardLogger() *slog.Logger {
 
 // ---- canned DNS test servers -------------------------------------------
 
-// testConfig is the canned answer set of a fake DNS server.
+// testConfig is the canned answer set of a fake DNS server. ttl is the TTL of
+// every record; 0 makes the answer carry no TTL ("never expires").
 type testConfig struct {
 	replyA   []string // A answers
 	replyAAA []string // AAAA answers
+	ttl      uint32
 }
 
 // dnsWireResponse assembles a response message for a query, reusing the
@@ -36,8 +38,7 @@ func dnsWireResponse(pkg []byte, cfg testConfig) []byte {
 	r := append([]byte(nil), pkg[:msgHeaderLen]...)
 	copy(r[0:2], pkg[0:2])
 	r[2], r[3] = 0x80, 0x00 // response, rcode 0
-	binary.BigEndian.PutUint16(r[6:8], uint16(len(cfg.replyA)))
-	binary.BigEndian.PutUint16(r[8:10], uint16(len(cfg.replyAAA)))
+	binary.BigEndian.PutUint16(r[6:8], uint16(len(cfg.replyA)+len(cfg.replyAAA)))
 	r = append(r, pkg[msgHeaderLen:]...)
 
 	addRecords := func(qtype uint16, ips []string) {
@@ -53,7 +54,8 @@ func dnsWireResponse(pkg []byte, cfg testConfig) []byte {
 			rr = append(rr, 0x00, 0x00, 0x00, 0x01) // empty type, class IN
 			rr[2] = byte(qtype >> 8)
 			rr[3] = byte(qtype & 0xff)
-			rr = append(rr, 0x00, 0x00, 0x00, 0x3c) // ttl 60
+			rr = append(rr, 0x00, 0x00, 0x00, 0x00) // TTL
+			binary.BigEndian.PutUint32(rr[6:10], cfg.ttl)
 			rr = append(rr, 0x00, byte(len(data)))
 			rr = append(rr, data...)
 			r = append(r, rr...)

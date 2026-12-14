@@ -36,7 +36,7 @@ func newFakeDohServer(t *testing.T, cfg testConfig, wantJSON bool) *fakeDohS {
 				ips = cfg.replyAAA
 			}
 			w.Header().Set("content-type", "application/dns-json")
-			_ = json.NewEncoder(w).Encode(dohJSONResult{Answers: jsonAnswers(q.Get("name"), ips)})
+			_ = json.NewEncoder(w).Encode(dohJSONResult{Answers: jsonAnswers(q.Get("name"), ips, int(cfg.ttl))})
 			return
 		}
 		pkg, err := io.ReadAll(r.Body)
@@ -53,14 +53,14 @@ func newFakeDohServer(t *testing.T, cfg testConfig, wantJSON bool) *fakeDohS {
 	return s
 }
 
-func jsonAnswers(name string, ips []string) []dohJSONAnswer {
+func jsonAnswers(name string, ips []string, ttl int) []dohJSONAnswer {
 	out := make([]dohJSONAnswer, 0, len(ips))
 	for _, ip := range ips {
 		t := 1
 		if strings.Contains(ip, ":") {
 			t = 28
 		}
-		out = append(out, dohJSONAnswer{Name: name, Type: t, TTL: 60, Data: ip})
+		out = append(out, dohJSONAnswer{Name: name, Type: t, TTL: ttl, Data: ip})
 	}
 	return out
 }
