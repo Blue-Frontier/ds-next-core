@@ -130,6 +130,18 @@ func (c *ipChoice) count(ip string, isError bool) {
 	c.doCount(ip, isError)
 }
 
+// contains reports whether ip is one of the candidates. Outside feedback
+// arrives with the IP but not the family it came from, so the provider uses
+// this to find the cache entry the verdict belongs to.
+func (c *ipChoice) contains(ip string) bool {
+	for _, v := range c.order {
+		if v == ip {
+			return true
+		}
+	}
+	return false
+}
+
 // lru is a tiny bounded map with insertion-order eviction.
 type lru struct {
 	max int
@@ -140,7 +152,7 @@ type lru struct {
 
 type lruEntry struct {
 	key   string
-	value *ipChoice
+	value *dnsEntry
 }
 
 func newLRU(maxSize int) *lru {
@@ -150,8 +162,8 @@ func newLRU(maxSize int) *lru {
 	return &lru{max: maxSize, m: map[string]*list.Element{}, ll: list.New()}
 }
 
-// get returns the cached choice (bumping recency) or nil.
-func (c *lru) get(key string) *ipChoice {
+// get returns the cached entry (bumping recency) or nil.
+func (c *lru) get(key string) *dnsEntry {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	el, ok := c.m[key]
@@ -162,7 +174,7 @@ func (c *lru) get(key string) *ipChoice {
 	return el.Value.(*lruEntry).value
 }
 
-func (c *lru) set(key string, v *ipChoice) {
+func (c *lru) set(key string, v *dnsEntry) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if el, ok := c.m[key]; ok {

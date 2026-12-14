@@ -5,6 +5,7 @@ import (
 	"errors"
 	"math/rand"
 	"net"
+	"time"
 )
 
 // Minimal DNS wire format codec (RFC 1035), enough for A (1) / AAAA (28)
@@ -172,6 +173,30 @@ func (r *response) answerIPs(qtype uint16) []string {
 		}
 	}
 	return ips
+}
+
+// minTTL returns the smallest TTL carried by the records of qtype. The second
+// result is false when the answer has no such record or the smallest TTL is 0.
+// Both mean "no TTL": the answer then never expires, which is how the kernel
+// behaved before it tracked TTLs. (RFC 1035 makes a TTL 0 record uncacheable;
+// treating it as never-expiring keeps that answer usable instead of dropping
+// it, which would be a behaviour change of its own.)
+func (r *response) minTTL(qtype uint16) (time.Duration, bool) {
+	var smallest uint32
+	found := false
+	for _, a := range r.answers {
+		if a.typ != qtype {
+			continue
+		}
+		if !found || a.ttl < smallest {
+			smallest = a.ttl
+		}
+		found = true
+	}
+	if !found || smallest == 0 {
+		return 0, false
+	}
+	return time.Duration(smallest) * time.Second, true
 }
 
 // parseDomainName decodes a (possibly compressed) domain name and returns the
