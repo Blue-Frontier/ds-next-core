@@ -121,6 +121,18 @@ func (s *Server) Table() *rules.Table {
 	return &rules.Table{}
 }
 
+// ResetDNSChoices forgets the learned address verdicts for every host. The
+// mobile app calls it after the default network changes, because a verdict
+// learned on Wi-Fi may not hold on mobile data.
+func (s *Server) ResetDNSChoices() {
+	if s == nil {
+		return
+	}
+	if st := s.st(); st != nil && st.dns != nil {
+		st.dns.ResetChoice()
+	}
+}
+
 // filterDisabled drops the rules switched off in the UI.
 func filterDisabled(in map[string]map[string]config.Rule, disabled []config.DisabledRule) map[string]map[string]config.Rule {
 	off := make(map[string]map[string]bool, len(disabled))
