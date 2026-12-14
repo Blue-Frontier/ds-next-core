@@ -236,13 +236,10 @@ func StartKernel(configPath, listenAddr, caDir, logFile string) string {
 	return resultJSON(startResult{id, ""})
 }
 
-// KernelStats returns the traffic counters for a running instance as JSON.
-//
 // ResetKernelChoices drops the learned DNS choices of a running kernel. The
 // Android app calls it when the default network changes: an address that
 // worked on Wi-Fi may be poisoned on mobile data.
 //
-//export KernelStats
 //export ResetKernelChoices
 func ResetKernelChoices(handle int64) string {
 	mu.Lock()
@@ -255,6 +252,9 @@ func ResetKernelChoices(handle int64) string {
 	return `{"ok":true}`
 }
 
+// KernelStats returns the traffic counters for a running instance as JSON.
+//
+//export KernelStats
 func KernelStats(handle int64) string {
 	mu.Lock()
 	inst, ok := kernels[handle]
