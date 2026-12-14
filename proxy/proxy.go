@@ -79,6 +79,11 @@ type Server struct {
 	presetMu   sync.Mutex
 	presetDead map[string]time.Time
 
+	// raceMu guards the short-lived memory of which handshake strategy won for
+	// a host, so the race is paid once per host rather than per request.
+	raceMu  sync.Mutex
+	raceMem map[string]raceMemory
+
 	// state holds everything derived from the configuration. Swapping the
 	// pointer is how a reload takes effect: in-flight requests keep using the
 	// snapshot they started with.
@@ -109,6 +114,8 @@ type state struct {
 	scriptEnabled bool
 	// quic holds the HTTP/3 upstream setting ("server.setting.quicUpstream").
 	quic quicState
+	// race holds the transport strategy race ("server.setting.transportRace").
+	race raceState
 }
 
 func (s *Server) st() *state { return s.state.Load() }
@@ -131,6 +138,12 @@ func (s *Server) ResetDNSChoices() {
 	if st := s.st(); st != nil && st.dns != nil {
 		st.dns.ResetChoice()
 	}
+	// Which handshake gets through is as network specific as which address
+	// answers: a disguise that survived on Wi-Fi is often the name mobile data
+	// resets. The same signal drops both verdicts.
+	s.raceMu.Lock()
+	s.raceMem = nil
+	s.raceMu.Unlock()
 }
 
 // filterDisabled drops the rules switched off in the UI.
@@ -201,6 +214,7 @@ func buildState(cfg *config.Config, scripts *scriptstore.Store, log *slog.Logger
 		tlsVersions:      tlsVersionMap(cfg.Server.Setting.TLSVersionMapping),
 		scriptEnabled:    cfg.Server.Setting.Script.EnabledOrDefault(),
 		quic:             newQuicState(cfg.Server.Setting.QuicUpstream),
+		race:             newRaceState(cfg.Server.Setting.TransportRace),
 	}, nil
 }
 
@@ -843,16 +857,58 @@ func (s *Server) dialWithBackup(ctx context.Context, host, port, scheme string, 
 	return nil, "", host, lastErr
 }
 
-// dialUpstream resolves and connects to the origin, applying SNI overrides.//
+// dialUpstream resolves and connects to the origin, applying SNI overrides.
 // Resolution mirrors the desktop kernel's selection order: preset IP list
 // wins, then the per-host provider mapping (DoH/DoT/TCP/UDP), and hosts that
 // only carry an SNI rule go through the ForSNI provider so their address
 // comes from the protected DNS pipe instead of the plain system DNS (which is
 // what makes `sni` usable in the first place).
+//
+// With the transport race off — the default — this is the historical single
+// attempt and nothing below changes.
 func (s *Server) dialUpstream(ctx context.Context, host, port, scheme string, action rules.Action, matched bool) (net.Conn, string, error) {
-	ips, err := s.resolve(ctx, host, action, matched)
+	st := s.st()
+	if st == nil || !st.race.enabled || scheme != "https" {
+		conn, ip, _, err := s.dialUpstreamWith(ctx, host, port, scheme, action, matched, dialPolicy{strategy: strategyAuto, note: true})
+		return conn, ip, err
+	}
+
+	// A winner is reused for a while: paying the race on every request would
+	// trade one slow handshake for three. The memory is per host, and a reload
+	// or a network change can invalidate it, so it is only ever a hint.
+	if winner := s.raceRemembered(host); winner != strategyAuto {
+		conn, ip, effective, err := s.dialUpstreamWith(ctx, host, port, scheme, action, matched,
+			dialPolicy{strategy: winner, note: true})
+		if err == nil {
+			if effective != winner {
+				// The rule changed under the memory (or ECH was refused and the
+				// fallback carried the connection): remember what really worked.
+				s.raceRemember(host, effective, st.race.memory)
+			}
+			return conn, ip, nil
+		}
+		// The remembered strategy stopped working. Forget it and race afresh in
+		// this same request instead of making every later request pay a doomed
+		// dial first.
+		s.Log.Debug("transport race memory dropped", "host", host,
+			"strategy", string(winner), "err", err)
+		s.raceForget(host)
+	}
+
+	conn, ip, effective, err := s.raceTransports(ctx, host, port, scheme, action, matched)
 	if err != nil {
 		return nil, "", err
+	}
+	s.raceRemember(host, effective, st.race.memory)
+	return conn, ip, nil
+}
+
+// dialUpstreamWith is one upstream dial under a fixed handshake policy. The
+// address selection is shared by every policy; only the handshake differs.
+func (s *Server) dialUpstreamWith(ctx context.Context, host, port, scheme string, action rules.Action, matched bool, policy dialPolicy) (net.Conn, string, strategy, error) {
+	ips, err := s.resolve(ctx, host, action, matched)
+	if err != nil {
+		return nil, "", policy.strategy, err
 	}
 
 	// The preset list is a hint, not a hard override. Once its addresses are
@@ -860,18 +916,21 @@ func (s *Server) dialUpstream(ctx context.Context, host, port, scheme string, ac
 	// full dial budget before reaching the DNS fallback.
 	fresh := !s.st().dns.UsesPreset(host) || !s.presetConsideredDead(host)
 	if fresh {
-		if up, ip, ok := s.raceAll(ctx, host, port, scheme, action, matched, ips); ok {
-			return up, ip, nil
+		if up, ip, eff, ok := s.raceAll(ctx, host, port, scheme, action, matched, ips, policy); ok {
+			return up, ip, eff, nil
 		}
-		if s.st().dns.UsesPreset(host) {
+		// A racing candidate does not get to condemn the preset list: another
+		// candidate may be connecting through it right now. The host-level
+		// verdict belongs to the winner (or to a race where everything failed).
+		if policy.note && s.st().dns.UsesPreset(host) {
 			s.markPresetDead(host)
 		}
 	}
 
 	if alt, aerr := s.st().dns.LookupFallback(ctx, host); aerr == nil && len(alt) > 0 && !sameIPSet(alt, ips) {
 		s.Log.Debug("preset addresses failed, retrying via DNS", "host", host, "count", len(alt))
-		if up, ip, ok := s.raceAll(ctx, host, port, scheme, action, matched, alt); ok {
-			return up, ip, nil
+		if up, ip, eff, ok := s.raceAll(ctx, host, port, scheme, action, matched, alt, policy); ok {
+			return up, ip, eff, nil
 		}
 	}
 
@@ -879,36 +938,40 @@ func (s *Server) dialUpstream(ctx context.Context, host, port, scheme string, ac
 	// Either way the mark has been proven a guess, so drop it and let the next
 	// request lead with the preset again.
 	if !fresh {
-		s.clearPresetDead(host)
-		if up, ip, ok := s.raceAll(ctx, host, port, scheme, action, matched, ips); ok {
-			return up, ip, nil
+		if policy.note {
+			s.clearPresetDead(host)
+		}
+		if up, ip, eff, ok := s.raceAll(ctx, host, port, scheme, action, matched, ips, policy); ok {
+			return up, ip, eff, nil
 		}
 	}
-	return nil, "", errors.New("no usable address")
+	return nil, "", policy.strategy, errors.New("no usable address")
 }
 
 // raceAll dials the candidates batch by batch, returning the first usable
 // connection. Failures feed the DNS preference so dead addresses sink.
-func (s *Server) raceAll(ctx context.Context, host, port, scheme string, action rules.Action, matched bool, ips []net.IP) (net.Conn, string, bool) {
+func (s *Server) raceAll(ctx context.Context, host, port, scheme string, action rules.Action, matched bool, ips []net.IP, policy dialPolicy) (net.Conn, string, strategy, bool) {
 	const batchSize = 6
 	for start := 0; start < len(ips); start += batchSize {
 		end := start + batchSize
 		if end > len(ips) {
 			end = len(ips)
 		}
-		up, connIdx, lastErr := s.raceDial(ctx, host, port, scheme, action, matched, ips, start, end)
+		up, connIdx, eff, lastErr := s.raceDial(ctx, host, port, scheme, action, matched, ips, start, end, policy)
 		if up != nil {
 			s.st().dns.Note(host, ips[connIdx].String(), false)
-			return up, ips[connIdx].String(), true
+			return up, ips[connIdx].String(), eff, true
 		}
-		for i := start; i < end; i++ {
-			s.st().dns.Note(host, ips[i].String(), true)
+		if policy.note {
+			for i := start; i < end; i++ {
+				s.st().dns.Note(host, ips[i].String(), true)
+			}
 		}
 		if lastErr == nil {
 			s.Log.Debug("race dial failed", "host", host, "from", start, "to", end)
 		}
 	}
-	return nil, "", false
+	return nil, "", policy.strategy, false
 }
 
 // sameIPSet reports whether two candidate lists hold the same addresses.
@@ -932,7 +995,7 @@ func sameIPSet(a, b []net.IP) bool {
 // first connection that becomes fully usable (TCP plus, for https, a verified
 // handshake). Losers are cancelled; ones that already failed are reported via
 // DNS.Note so the address preference demotes them relative to the winner.
-func (s *Server) raceDial(ctx context.Context, host, port, scheme string, action rules.Action, matched bool, ips []net.IP, start, end int) (net.Conn, int, error) {
+func (s *Server) raceDial(ctx context.Context, host, port, scheme string, action rules.Action, matched bool, ips []net.IP, start, end int, policy dialPolicy) (net.Conn, int, strategy, error) {
 	// ctx time-bounds the whole batch: dial and handshake budgets.
 	bctx, cancel := context.WithTimeout(ctx, s.DialTimeout*time.Duration(end-start))
 	defer cancel()
@@ -942,6 +1005,7 @@ func (s *Server) raceDial(ctx context.Context, host, port, scheme string, action
 	type attempt struct {
 		idx  int
 		conn net.Conn
+		used strategy
 		err  error
 	}
 	results := make(chan attempt, end-start)
@@ -949,16 +1013,17 @@ func (s *Server) raceDial(ctx context.Context, host, port, scheme string, action
 	for i := start; i < end; i++ {
 		go func(idx int, ip net.IP) {
 			ta := time.Now()
-			sn, err := s.dialOne(bctx, dialer, host, port, scheme, action, matched, ip)
+			sn, used, err := s.dialOne(bctx, dialer, host, port, scheme, action, matched, ip, policy)
 			if err != nil {
 				s.Log.Debug("dial attempt failed", "host", host, "ip", ip.String(), "ms", time.Since(ta).Milliseconds(), "err", err)
 			}
-			results <- attempt{idx: idx, conn: sn, err: err}
+			results <- attempt{idx: idx, conn: sn, used: used, err: err}
 		}(i, ips[i])
 	}
 
 	var conn net.Conn
 	connIdx := -1
+	used := policy.strategy
 	var lastErr error
 	seen := make(map[int]bool)
 	for len(seen) < end-start {
@@ -978,33 +1043,39 @@ func (s *Server) raceDial(ctx context.Context, host, port, scheme string, action
 			cancel()
 			conn = r.conn
 			connIdx = r.idx
+			used = r.used
 		} else {
 			r.conn.Close() // a duplicate usable connection; discard
 		}
 	}
 	// Demote batch candidates that reported failure up to (but not incl.)
-	// the winner index, mirroring the serial order semantics.
+	// the winner index, mirroring the serial order semantics. A racing strategy
+	// suppresses this: its failures are about the handshake, not the address.
 	if connIdx >= 0 {
-		for i := start; i < connIdx; i++ {
-			s.st().dns.Note(host, ips[i].String(), true)
+		if policy.note {
+			for i := start; i < connIdx; i++ {
+				s.st().dns.Note(host, ips[i].String(), true)
+			}
 		}
 		s.Log.Debug("dial winner", "host", host, "ip", ips[connIdx].String(), "ms", time.Since(batchAt).Milliseconds())
 	} else {
 		connIdx = start // so the caller's fallback Note loop covers the batch
 	}
-	return conn, connIdx, lastErr
+	return conn, connIdx, used, lastErr
 }
 
-// dialOne opens one candidate: TCP dial then, for https, the SNI override and
-// upstream chain verification exactly as the desktop kernel does.
-func (s *Server) dialOne(ctx context.Context, dialer *net.Dialer, host, port, scheme string, action rules.Action, matched bool, ip net.IP) (net.Conn, error) {
+// dialOne opens one candidate: TCP dial then, for https, the handshake the
+// policy selects and upstream chain verification exactly as the desktop kernel
+// does. The strategy it reports is what the connection actually turned out to
+// be, which differs from the requested one when a refused ECH falls back.
+func (s *Server) dialOne(ctx context.Context, dialer *net.Dialer, host, port, scheme string, action rules.Action, matched bool, ip net.IP, policy dialPolicy) (net.Conn, strategy, error) {
 	addr := net.JoinHostPort(ip.String(), port)
 	raw, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, err
+		return nil, policy.strategy, err
 	}
 	if scheme != "https" {
-		return raw, nil
+		return raw, policy.strategy, nil
 	}
 
 	sni := ""
@@ -1035,19 +1106,36 @@ func (s *Server) dialOne(ctx context.Context, dialer *net.Dialer, host, port, sc
 	// Encrypted Client Hello hides the destination inside the handshake, which
 	// subsumes a disguise: the outer name has to be the ECH public name, so an
 	// available ECH configuration wins and a configured sni is ignored.
+	//
+	// The explicit sni and direct candidates are the exception: they exist to
+	// find out whether the plain handshake works where ECH (or the disguise) is
+	// exactly what the network refuses, so they never offer ECH.
+	wantsECH := policy.strategy != strategySNI && policy.strategy != strategyDirect
 	ech := false
-	if list := s.echConfigList(ctx, host); len(list) > 0 && ctx.Value(skipECHKey{}) == nil {
-		// Go uses the ECHConfigList from the host's HTTPS record, and ECH needs
-		// TLS 1.3. A rejected ECH falls back to a plain handshake because no
-		// rejection callback is installed.
-		cfg.EncryptedClientHelloConfigList = list
-		cfg.MinVersion = tls.VersionTLS13
-		ech = true
-		s.Log.Debug("ech enabled", "host", host, "bytes", len(list))
+	if wantsECH {
+		if list := s.echConfigList(ctx, host); len(list) > 0 && ctx.Value(skipECHKey{}) == nil {
+			// Go uses the ECHConfigList from the host's HTTPS record, and ECH
+			// needs TLS 1.3. A rejected ECH falls back to a plain handshake
+			// because no rejection callback is installed.
+			cfg.EncryptedClientHelloConfigList = list
+			cfg.MinVersion = tls.VersionTLS13
+			ech = true
+			s.Log.Debug("ech enabled", "host", host, "bytes", len(list))
+		}
 	}
-	disguise := sni != "" && !ech
+	disguise := sni != "" && !ech && policy.strategy != strategyDirect
 	if disguise {
 		cfg.ServerName = sni
+	}
+
+	// What this connection really is. An ECH attempt the server refused falls
+	// back below, and the connection that survives is the disguise or plain TLS.
+	effective := policy.strategy
+	if effective == strategyECH && !ech {
+		effective = strategyDirect
+		if disguise {
+			effective = strategySNI
+		}
 	}
 
 	// Disguising the name, or verifying against another host, makes the
@@ -1087,7 +1175,7 @@ func (s *Server) dialOne(ctx context.Context, dialer *net.Dialer, host, port, sc
 		uconn = utls.UClient(raw, cfg, utls.HelloCustom)
 		if err := uconn.ApplyPreset(&spec); err != nil {
 			raw.Close()
-			return nil, err
+			return nil, policy.strategy, err
 		}
 	}
 	if err := uconn.HandshakeContext(ctx); err != nil {
@@ -1106,26 +1194,26 @@ func (s *Server) dialOne(ctx context.Context, dialer *net.Dialer, host, port, sc
 				cancel()
 				if len(fresh) > 0 {
 					s.Log.Debug("ech rejected, refreshed config and retrying", "host", host, "bytes", len(fresh))
-					return s.dialOne(context.WithValue(ctx, refreshECHKey{}, true), dialer, host, port, scheme, action, matched, ip)
+					return s.dialOne(context.WithValue(ctx, refreshECHKey{}, true), dialer, host, port, scheme, action, matched, ip, policy)
 				}
 			}
 			if ctx.Value(skipECHKey{}) == nil {
 				// A fresh list is unavailable or was rejected too; a plain
 				// handshake is the only way left.
 				s.Log.Debug("ech rejected, retrying without it", "host", host)
-				return s.dialOne(context.WithValue(ctx, skipECHKey{}, true), dialer, host, port, scheme, action, matched, ip)
+				return s.dialOne(context.WithValue(ctx, skipECHKey{}, true), dialer, host, port, scheme, action, matched, ip, policy)
 			}
 		}
-		return nil, err
+		return nil, policy.strategy, err
 	}
 	if !manualVerify {
-		return uconn, nil
+		return uconn, effective, nil
 	}
 	if err := verifyFor(tlsStateOf(uconn.ConnectionState()), verifyHost, s.UpstreamRootCAs); err != nil {
 		uconn.Close()
-		return nil, err
+		return nil, policy.strategy, err
 	}
-	return uconn, nil
+	return uconn, effective, nil
 }
 
 // tlsStateOf adapts the uTLS handshake state to the standard type the
