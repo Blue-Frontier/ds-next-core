@@ -504,6 +504,44 @@ type Setting struct {
 	// reset by name. Hosts lists the patterns it applies to; with no hosts the
 	// feature stays off, which is the default.
 	QuicUpstream QuicSetting `json:"quicUpstream,omitempty"`
+	// TransportRace optionally races several upstream handshake strategies.
+	TransportRace TransportRace `json:"transportRace,omitempty"`
+}
+
+// TransportRace configures the optional transport strategy race: for one host
+// the kernel dials several handshake policies at once and keeps the first that
+// completes a usable handshake. It stays off by default because it costs extra
+// connections, and the single policy the rule describes is right on most
+// networks; the race exists for the ones where the configured policy is
+// exactly what gets reset.
+type TransportRace struct {
+	// Enabled turns the race on. A plain true/false is accepted as well.
+	Enabled Flag `json:"enabled,omitempty"`
+	// Strategies lists the candidates in preference order. The known names are
+	// "ech", "sni" and "direct"; an empty list means all three, filtered to the
+	// ones the host and its rule actually allow.
+	Strategies StringList `json:"strategies,omitempty"`
+	// MemorySeconds is how long the winner is reused before racing again.
+	// Zero means the default (300s).
+	MemorySeconds int `json:"memorySeconds,omitempty"`
+}
+
+// UnmarshalJSON accepts both the object form and a bare boolean, so a user
+// layer can write "transportRace": true without repeating the defaults. The
+// rest of the configuration uses the same shorthand for its switches.
+func (t *TransportRace) UnmarshalJSON(b []byte) error {
+	switch strings.TrimSpace(string(b)) {
+	case "true", "false", "null":
+		*t = TransportRace{Enabled: Flag(strings.TrimSpace(string(b)) == "true")}
+		return nil
+	}
+	type alias TransportRace
+	var a alias
+	if err := json.Unmarshal(b, &a); err != nil {
+		return err
+	}
+	*t = TransportRace(a)
+	return nil
 }
 
 // QuicSetting configures the HTTP/3 upstream. It stays off unless a host list is
